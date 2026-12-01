@@ -9,6 +9,8 @@ import com.innowise.orderservice.dto.response.UserDto;
 import com.innowise.orderservice.entity.Item;
 import com.innowise.orderservice.entity.Order;
 import com.innowise.orderservice.entity.OrderItem;
+import com.innowise.orderservice.entity.OrderStatus;
+import com.innowise.orderservice.event.PaymentCompletedEvent;
 import com.innowise.orderservice.exception.ResourceNotFoundException;
 import com.innowise.orderservice.exception.UserServiceUnavailableException;
 import com.innowise.orderservice.mapper.OrderMapper;
@@ -611,6 +613,124 @@ class OrderServiceTest {
         verify(userClient).getUserByEmail(email);
         verify(itemRepository).findAllById(List.of(1L, 2L));
         verifyNoInteractions(orderMapper);
+        verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    // Payment event tests
+
+    @Test
+    void handlePaymentCompleted_shouldSetOrderStatusToPaidWhenPaymentSucceeds() {
+        Long orderId = 1L;
+
+        Order order = new Order();
+        order.setId(orderId);
+        order.setUserId(10L);
+        order.setTotalPrice(new BigDecimal("150.00"));
+        order.setStatus(OrderStatus.CREATED);
+
+        PaymentCompletedEvent event = new PaymentCompletedEvent(
+                "payment-1",
+                orderId,
+                10L,
+                "SUCCESS",
+                new BigDecimal("150.00")
+        );
+
+        when(orderRepository.findById(orderId))
+                .thenReturn(Optional.of(order));
+
+        orderService.handlePaymentCompleted(event);
+
+        assertEquals(OrderStatus.PAID, order.getStatus());
+
+        verify(orderRepository).findById(orderId);
+        verify(orderRepository).save(order);
+    }
+
+    @Test
+    void handlePaymentCompleted_shouldSetOrderStatusToPaymentFailedWhenPaymentFails() {
+        Long orderId = 2L;
+
+        Order order = new Order();
+        order.setId(orderId);
+        order.setUserId(10L);
+        order.setTotalPrice(new BigDecimal("200.00"));
+        order.setStatus(OrderStatus.CREATED);
+
+        PaymentCompletedEvent event = new PaymentCompletedEvent(
+                "payment-2",
+                orderId,
+                10L,
+                "FAILED",
+                new BigDecimal("200.00")
+        );
+
+        when(orderRepository.findById(orderId))
+                .thenReturn(Optional.of(order));
+
+        orderService.handlePaymentCompleted(event);
+
+        assertEquals(OrderStatus.PAYMENT_FAILED, order.getStatus());
+
+        verify(orderRepository).findById(orderId);
+        verify(orderRepository).save(order);
+    }
+
+    @Test
+    void handlePaymentCompleted_shouldNotUpdateOrderWhenUserIdDoesNotMatch() {
+        Long orderId = 3L;
+
+        Order order = new Order();
+        order.setId(orderId);
+        order.setUserId(10L);
+        order.setTotalPrice(new BigDecimal("150.00"));
+        order.setStatus(OrderStatus.CREATED);
+
+        PaymentCompletedEvent event = new PaymentCompletedEvent(
+                "payment-3",
+                orderId,
+                99L,
+                "SUCCESS",
+                new BigDecimal("150.00")
+        );
+
+        when(orderRepository.findById(orderId))
+                .thenReturn(Optional.of(order));
+
+        orderService.handlePaymentCompleted(event);
+
+        assertEquals(OrderStatus.CREATED, order.getStatus());
+
+        verify(orderRepository).findById(orderId);
+        verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    @Test
+    void handlePaymentCompleted_shouldNotUpdateOrderWhenPaymentAmountDoesNotMatch() {
+        Long orderId = 4L;
+
+        Order order = new Order();
+        order.setId(orderId);
+        order.setUserId(10L);
+        order.setTotalPrice(new BigDecimal("150.00"));
+        order.setStatus(OrderStatus.CREATED);
+
+        PaymentCompletedEvent event = new PaymentCompletedEvent(
+                "payment-4",
+                orderId,
+                10L,
+                "SUCCESS",
+                new BigDecimal("100.00")
+        );
+
+        when(orderRepository.findById(orderId))
+                .thenReturn(Optional.of(order));
+
+        orderService.handlePaymentCompleted(event);
+
+        assertEquals(OrderStatus.CREATED, order.getStatus());
+
+        verify(orderRepository).findById(orderId);
         verify(orderRepository, never()).save(any(Order.class));
     }
 }

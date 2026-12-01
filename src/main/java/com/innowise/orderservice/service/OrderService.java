@@ -9,6 +9,7 @@ import com.innowise.orderservice.dto.response.UserDto;
 import com.innowise.orderservice.entity.Item;
 import com.innowise.orderservice.entity.Order;
 import com.innowise.orderservice.entity.OrderStatus;
+import com.innowise.orderservice.event.PaymentCompletedEvent;
 import com.innowise.orderservice.exception.ResourceNotFoundException;
 import com.innowise.orderservice.mapper.OrderMapper;
 import com.innowise.orderservice.repository.ItemRepository;
@@ -57,7 +58,9 @@ public class OrderService {
         for (OrderItemRequest line : lines) {
             Item item = itemsById.get(line.itemId());
             order.addItem(orderMapper.toOrderItem(line, item));
-            total = total.add(item.getPrice().multiply(BigDecimal.valueOf(line.quantity())));
+            total = total.add(
+                    item.getPrice().multiply(BigDecimal.valueOf(line.quantity()))
+            );
         }
         order.setTotalPrice(total);
 
@@ -90,8 +93,10 @@ public class OrderService {
             List<OrderStatus> statuses,
             Pageable pageable
     ) {
-        log.debug("Fetching orders with filters: createdFrom={}, createdTo={}, statuses={}",
-                createdFrom, createdTo, statuses);
+        log.debug(
+                "Fetching orders with filters: createdFrom={}, createdTo={}, statuses={}",
+                createdFrom, createdTo, statuses
+        );
 
         Specification<Order> specification = Specification
                 .where(OrderSpecification.createdFrom(createdFrom))
@@ -123,7 +128,64 @@ public class OrderService {
         log.info("Order deleted successfully with id: {}", id);
     }
 
-    private OrderResponse toResponse(Order order, Map<String, Optional<UserDto>> users) {
+    @Transactional
+    public void handlePaymentCompleted(PaymentCompletedEvent event) {
+        log.info(
+                "Processing payment event: paymentId={}, orderId={}, status={}",
+                event.paymentId(),
+                event.orderId(),
+                event.status()
+        );
+
+        Order order = findOrderById(event.orderId());
+
+        if (!order.getUserId().equals(event.userId())) {
+            log.error(
+                    "Payment event userId does not match order owner. Order id: {}",
+                    event.orderId()
+            );
+            return;
+        }
+
+        if (order.getTotalPrice().compareTo(event.paymentAmount()) != 0) {
+            log.error(
+                    "Payment amount does not match order total. Order id: {}",
+                    event.orderId()
+            );
+            return;
+        }
+
+        if (order.getStatus() != OrderStatus.CREATED) {
+            log.warn(
+                    "Order {} is not in CREATED status. Current status: {}",
+                    event.orderId(),
+                    order.getStatus()
+            );
+            return;
+        }
+
+        switch (event.status()) {
+            case "SUCCESS" -> order.setStatus(OrderStatus.PAID);
+            case "FAILED" -> order.setStatus(OrderStatus.PAYMENT_FAILED);
+            default -> {
+                log.warn("Unknown payment status: {}", event.status());
+                return;
+            }
+        }
+
+        orderRepository.save(order);
+
+        log.info(
+                "Order {} status updated to {}",
+                order.getId(),
+                order.getStatus()
+        );
+    }
+
+    private OrderResponse toResponse(
+            Order order,
+            Map<String, Optional<UserDto>> users
+    ) {
         UserDto user = users
                 .computeIfAbsent(order.getUserEmail(), this::resolveUser)
                 .orElse(null);
@@ -148,8 +210,11 @@ public class OrderService {
                 });
     }
 
-    private List<OrderItemRequest> mergeDuplicateLines(List<OrderItemRequest> lines) {
+    private List<OrderItemRequest> mergeDuplicateLines(
+            List<OrderItemRequest> lines
+    ) {
         Map<Long, Integer> quantities = new LinkedHashMap<>();
+
         for (OrderItemRequest line : lines) {
             quantities.merge(line.itemId(), line.quantity(), Integer::sum);
         }
@@ -160,9 +225,12 @@ public class OrderService {
     }
 
     private Map<Long, Item> loadItems(List<OrderItemRequest> lines) {
-        List<Long> ids = lines.stream().map(OrderItemRequest::itemId).toList();
+        List<Long> ids = lines.stream()
+                .map(OrderItemRequest::itemId)
+                .toList();
 
         Map<Long, Item> found = new HashMap<>();
+
         for (Item item : itemRepository.findAllById(ids)) {
             found.put(item.getId(), item);
         }
