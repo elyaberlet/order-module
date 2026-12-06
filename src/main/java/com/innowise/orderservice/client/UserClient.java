@@ -73,7 +73,7 @@ public class UserClient {
     }
 
     private Optional<UserDto> fallback(Throwable throwable) {
-        log.warn("User Service call failed: {}", describe(throwable));
+        log.warn("User Service call failed", throwable);
 
         throw new UserServiceUnavailableException(
                 "User Service is currently unavailable",
