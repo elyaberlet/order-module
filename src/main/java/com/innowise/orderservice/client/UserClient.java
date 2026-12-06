@@ -7,6 +7,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreakerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.client.RestClient;
 
 import java.util.Optional;
@@ -30,8 +31,16 @@ public class UserClient {
     }
 
     public UserDto getUserByEmail(String email) {
+        return findUser("/api/users/email/{email}", email);
+    }
+
+    public UserDto getUserById(Long id) {
+        return findUser("/api/users/{id}", id);
+    }
+
+    private UserDto findUser(String uriTemplate, Object variable) {
         Optional<UserDto> result = circuitBreakerFactory.create("userService").run(
-                () -> fetch(email, false),
+                () -> fetch(uriTemplate, variable, false),
                 this::fallback
         );
 
@@ -40,13 +49,13 @@ public class UserClient {
         );
     }
 
-    private Optional<UserDto> fetch(String email, boolean retried) {
+    private Optional<UserDto> fetch(String uriTemplate, Object variable, boolean retried) {
         String token = tokenProvider.get();
 
         try {
             return Optional.ofNullable(
                     restClient.get()
-                            .uri("/api/users/email/{email}", email)
+                            .uri(uriTemplate, variable)
                             .headers(headers -> headers.setBearerAuth(token))
                             .retrieve()
                             .body(UserDto.class)
@@ -59,16 +68,23 @@ public class UserClient {
             }
 
             tokenProvider.invalidate();
-            return fetch(email, true);
+            return fetch(uriTemplate, variable, true);
         }
     }
 
     private Optional<UserDto> fallback(Throwable throwable) {
-        log.warn("User Service call failed: {}", throwable.toString());
+        log.warn("User Service call failed: {}", describe(throwable));
 
         throw new UserServiceUnavailableException(
                 "User Service is currently unavailable",
                 throwable
         );
+    }
+
+    private static String describe(Throwable throwable) {
+        if (throwable instanceof RestClientResponseException response) {
+            return "HTTP " + response.getStatusCode().value();
+        }
+        return throwable.getClass().getSimpleName();
     }
 }

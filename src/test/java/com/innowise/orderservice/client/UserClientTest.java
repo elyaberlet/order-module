@@ -16,7 +16,6 @@ import org.springframework.web.client.RestClient;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -37,13 +36,12 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withUnauthorizedRequest;
 import static org.springframework.http.HttpStatus.NOT_FOUND;
 
-@SuppressWarnings({"unchecked", "rawtypes"})
 class UserClientTest {
 
     private static final String EMAIL = "customer@example.com";
 
-    private static final String USER_URL_PREFIX =
-            "http://user-service:8081/api/users/email/";
+    private static final String USER_BY_ID_URL =
+            "http://user-service:8081/api/users/10";
 
     private static final String USER_JSON =
             "{\"id\":10,\"name\":\"John\",\"surname\":\"Doe\",\"email\":\""
@@ -82,90 +80,18 @@ class UserClientTest {
     }
 
     @Test
-    void getUserByEmail_shouldReturnUserAndSendServiceToken() {
-        when(tokenProvider.get()).thenReturn("service-token");
-
-        server.expect(once(), requestTo(startsWith(USER_URL_PREFIX)))
-                .andExpect(method(HttpMethod.GET))
-                .andExpect(header(
-                        HttpHeaders.AUTHORIZATION,
-                        "Bearer service-token"
-                ))
-                .andRespond(withSuccess(
-                        USER_JSON,
-                        MediaType.APPLICATION_JSON
-                ));
-
-        UserDto result = userClient.getUserByEmail(EMAIL);
-
-        assertEquals(
-                new UserDto(10L, "John", "Doe", EMAIL),
-                result
-        );
-
-        server.verify();
-    }
-
-    @Test
-    void getUserByEmail_shouldThrowResourceNotFoundWhenUserDoesNotExist() {
-        when(tokenProvider.get()).thenReturn("service-token");
-
-        server.expect(once(), requestTo(startsWith(USER_URL_PREFIX)))
-                .andRespond(withStatus(NOT_FOUND));
-
-        assertThrows(
-                ResourceNotFoundException.class,
-                () -> userClient.getUserByEmail(EMAIL)
-        );
-
-        verify(tokenProvider, never()).invalidate();
-        server.verify();
-    }
-
-    @Test
-    void getUserByEmail_shouldRefreshTokenAndRetryAfterUnauthorized() {
-        when(tokenProvider.get())
-                .thenReturn("old-token", "new-token");
-
-        server.expect(once(), requestTo(startsWith(USER_URL_PREFIX)))
-                .andExpect(header(
-                        HttpHeaders.AUTHORIZATION,
-                        "Bearer old-token"
-                ))
-                .andRespond(withUnauthorizedRequest());
-
-        server.expect(once(), requestTo(startsWith(USER_URL_PREFIX)))
-                .andExpect(header(
-                        HttpHeaders.AUTHORIZATION,
-                        "Bearer new-token"
-                ))
-                .andRespond(withSuccess(
-                        USER_JSON,
-                        MediaType.APPLICATION_JSON
-                ));
-
-        UserDto result = userClient.getUserByEmail(EMAIL);
-
-        assertEquals(10L, result.id());
-        verify(tokenProvider).invalidate();
-        verify(tokenProvider, times(2)).get();
-
-        server.verify();
-    }
-
-    @Test
-    void getUserByEmail_shouldThrowExceptionWhenRetryAlsoReturnsUnauthorized() {
+    void getUserById_shouldThrowExceptionWhenRetryAlsoReturnsUnauthorized() {
         when(tokenProvider.get())
                 .thenReturn("old-token", "new-token");
 
         server.expect(
                 org.springframework.test.web.client.ExpectedCount.times(2),
-                requestTo(startsWith(USER_URL_PREFIX))
+                requestTo(USER_BY_ID_URL)
         ).andRespond(withUnauthorizedRequest());
 
         assertThrows(
                 UserServiceUnavailableException.class,
-                () -> userClient.getUserByEmail(EMAIL)
+                () -> userClient.getUserById(10L)
         );
 
         verify(tokenProvider, times(1)).invalidate();
@@ -175,22 +101,7 @@ class UserClientTest {
     }
 
     @Test
-    void getUserByEmail_shouldThrowExceptionWhenUserServiceFails() {
-        when(tokenProvider.get()).thenReturn("service-token");
-
-        server.expect(once(), requestTo(startsWith(USER_URL_PREFIX)))
-                .andRespond(withServerError());
-
-        assertThrows(
-                UserServiceUnavailableException.class,
-                () -> userClient.getUserByEmail(EMAIL)
-        );
-
-        server.verify();
-    }
-
-    @Test
-    void getUserByEmail_shouldThrowExceptionWhenCircuitIsOpen() {
+    void getUserById_shouldThrowExceptionWhenCircuitIsOpen() {
         reset(circuitBreaker);
 
         doAnswer(invocation -> {
@@ -206,7 +117,82 @@ class UserClientTest {
 
         assertThrows(
                 UserServiceUnavailableException.class,
-                () -> userClient.getUserByEmail(EMAIL)
+                () -> userClient.getUserById(10L)
+        );
+
+        server.verify();
+    }
+
+    @Test
+    void getUserById_shouldReturnUserAndSendServiceToken() {
+        when(tokenProvider.get()).thenReturn("service-token");
+
+        server.expect(once(), requestTo(USER_BY_ID_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header(
+                        HttpHeaders.AUTHORIZATION,
+                        "Bearer service-token"
+                ))
+                .andRespond(withSuccess(
+                        USER_JSON,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        UserDto result = userClient.getUserById(10L);
+
+        assertEquals(new UserDto(10L, "John", "Doe", EMAIL), result);
+
+        server.verify();
+    }
+
+    @Test
+    void getUserById_shouldThrowResourceNotFoundWhenUserDoesNotExist() {
+        when(tokenProvider.get()).thenReturn("service-token");
+
+        server.expect(once(), requestTo(USER_BY_ID_URL))
+                .andRespond(withStatus(NOT_FOUND));
+
+        assertThrows(
+                ResourceNotFoundException.class,
+                () -> userClient.getUserById(10L)
+        );
+
+        verify(tokenProvider, never()).invalidate();
+        server.verify();
+    }
+
+    @Test
+    void getUserById_shouldRefreshTokenAndRetryAfterUnauthorized() {
+        when(tokenProvider.get())
+                .thenReturn("old-token", "new-token");
+
+        server.expect(once(), requestTo(USER_BY_ID_URL))
+                .andExpect(header(HttpHeaders.AUTHORIZATION, "Bearer old-token"))
+                .andRespond(withUnauthorizedRequest());
+
+        server.expect(once(), requestTo(USER_BY_ID_URL))
+                .andExpect(header(HttpHeaders.AUTHORIZATION, "Bearer new-token"))
+                .andRespond(withSuccess(
+                        USER_JSON,
+                        MediaType.APPLICATION_JSON
+                ));
+
+        assertEquals(10L, userClient.getUserById(10L).id());
+
+        verify(tokenProvider).invalidate();
+        server.verify();
+    }
+
+    @Test
+    void getUserById_shouldThrowExceptionWhenUserServiceFails() {
+        when(tokenProvider.get()).thenReturn("service-token");
+
+        server.expect(once(), requestTo(USER_BY_ID_URL))
+                .andRespond(withServerError());
+
+        assertThrows(
+                UserServiceUnavailableException.class,
+                () -> userClient.getUserById(10L)
         );
 
         server.verify();

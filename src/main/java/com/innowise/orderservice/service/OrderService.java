@@ -10,49 +10,83 @@ import com.innowise.orderservice.entity.Item;
 import com.innowise.orderservice.entity.Order;
 import com.innowise.orderservice.entity.OrderStatus;
 import com.innowise.orderservice.event.PaymentCompletedEvent;
+import com.innowise.orderservice.exception.InvalidOrderStatusTransitionException;
 import com.innowise.orderservice.exception.ResourceNotFoundException;
+import com.innowise.orderservice.exception.UserServiceUnavailableException;
 import com.innowise.orderservice.mapper.OrderMapper;
 import com.innowise.orderservice.repository.ItemRepository;
 import com.innowise.orderservice.repository.OrderRepository;
+import com.innowise.orderservice.security.AuthenticatedUser;
 import com.innowise.orderservice.specification.OrderSpecification;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Supplier;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class OrderService {
+
+    private static final Set<OrderStatus> USER_SETTABLE_STATUSES = EnumSet.noneOf(OrderStatus.class);
 
     private final OrderRepository orderRepository;
     private final OrderMapper orderMapper;
     private final ItemRepository itemRepository;
-    private final UserClient userClient;
+    private final UserLookupService userLookup;
 
-    @Transactional
-    public OrderResponse create(CreateOrderRequest request) {
-        log.info("Creating order for user email: {}", request.email());
+    private final TransactionTemplate writeTransaction;
+    private final TransactionTemplate readTransaction;
 
-        UserDto user = userClient.getUserByEmail(request.email());
+    public OrderService(
+            OrderRepository orderRepository,
+            OrderMapper orderMapper,
+            ItemRepository itemRepository,
+            UserLookupService userLookup,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.orderRepository = orderRepository;
+        this.orderMapper = orderMapper;
+        this.itemRepository = itemRepository;
+        this.userLookup = userLookup;
 
+        this.writeTransaction = new TransactionTemplate(transactionManager);
+        this.readTransaction = new TransactionTemplate(transactionManager);
+        this.readTransaction.setReadOnly(true);
+    }
+
+    public OrderResponse create(CreateOrderRequest request, Long userId) {
+        if (userId == null) {
+            throw new AccessDeniedException("The token does not identify a user");
+        }
+
+        UserDto user = userLookup.getById(userId);
+        log.info("Creating order for user id: {}", userId);
+
+        return inTransaction(writeTransaction, () -> createOrder(request, user));
+    }
+
+    private OrderResponse createOrder(CreateOrderRequest request, UserDto user) {
         List<OrderItemRequest> lines = mergeDuplicateLines(request.items());
         Map<Long, Item> itemsById = loadItems(lines);
 
-        Order order = orderMapper.toEntity(request);
+        Order order = new Order();
         order.setUserId(user.id());
-        order.setUserEmail(user.email());
 
         BigDecimal total = BigDecimal.ZERO;
         for (OrderItemRequest line : lines) {
@@ -70,61 +104,104 @@ public class OrderService {
         return orderMapper.toResponse(savedOrder, user);
     }
 
-    @Transactional(readOnly = true)
-    public OrderResponse getById(Long id) {
+    public OrderResponse getById(Long id, AuthenticatedUser caller) {
         log.debug("Fetching order with id: {}", id);
-        return toResponse(findOrderById(id), new HashMap<>());
+
+        OrderResponse order = inTransaction(readTransaction,
+                () -> orderMapper.toResponse(findAccessibleOrder(id, caller), null));
+
+        return withUser(order, new HashMap<>());
     }
 
-    @Transactional(readOnly = true)
-    public List<OrderResponse> getByUserId(Long userId) {
+    public Page<OrderResponse> getByUserId(Long userId, Pageable pageable) {
         log.debug("Fetching orders for user id: {}", userId);
 
-        Map<String, Optional<UserDto>> users = new HashMap<>();
-        return orderRepository.findByUserId(userId).stream()
-                .map(order -> toResponse(order, users))
-                .toList();
+        Page<OrderResponse> page = inTransaction(readTransaction,
+                () -> orderRepository.findByUserId(userId, pageable)
+                        .map(order -> orderMapper.toResponse(order, null)));
+
+        Map<Long, Optional<UserDto>> users = new HashMap<>();
+        return page.map(order -> withUser(order, users));
     }
 
-    @Transactional(readOnly = true)
     public Page<OrderResponse> getAll(
             Instant createdFrom,
             Instant createdTo,
             List<OrderStatus> statuses,
-            Pageable pageable
+            Pageable pageable,
+            AuthenticatedUser caller
     ) {
         log.debug(
                 "Fetching orders with filters: createdFrom={}, createdTo={}, statuses={}",
                 createdFrom, createdTo, statuses
         );
 
+        Specification<Order> specification =
+                buildSpecification(createdFrom, createdTo, statuses, caller);
+
+        Page<OrderResponse> page = inTransaction(readTransaction,
+                () -> orderRepository.findAll(specification, pageable)
+                        .map(order -> orderMapper.toResponse(order, null)));
+
+        Map<Long, Optional<UserDto>> users = new HashMap<>();
+        return page.map(order -> withUser(order, users));
+    }
+
+    private Specification<Order> buildSpecification(
+            Instant createdFrom,
+            Instant createdTo,
+            List<OrderStatus> statuses,
+            AuthenticatedUser caller
+    ) {
         Specification<Order> specification = Specification
                 .where(OrderSpecification.createdFrom(createdFrom))
                 .and(OrderSpecification.createdTo(createdTo))
                 .and(OrderSpecification.statusIn(statuses));
 
-        Map<String, Optional<UserDto>> users = new HashMap<>();
-        return orderRepository.findAll(specification, pageable)
-                .map(order -> toResponse(order, users));
+        if (!caller.admin()) {
+            specification = specification.and(OrderSpecification.ownedBy(caller.id()));
+        }
+        return specification;
     }
 
-    @Transactional
-    public OrderResponse update(Long id, UpdateOrderRequest request) {
+    public OrderResponse update(Long id, UpdateOrderRequest request, AuthenticatedUser caller) {
         log.info("Updating order with id: {}", id);
 
-        Order order = findOrderById(id);
+        OrderResponse updated = inTransaction(writeTransaction,
+                () -> applyUpdate(id, request, caller));
+
+        log.info("Order updated successfully with id: {}", id);
+        return withUser(updated, new HashMap<>());
+    }
+
+    private OrderResponse applyUpdate(Long id, UpdateOrderRequest request, AuthenticatedUser caller) {
+        Order order = findAccessibleOrder(id, caller);
+        validateStatusChange(order, request.status(), caller);
+
         orderMapper.updateEntity(request, order);
         orderRepository.flush();
 
-        log.info("Order updated successfully with id: {}", id);
-        return toResponse(order, new HashMap<>());
+        return orderMapper.toResponse(order, null);
     }
 
-    @Transactional
-    public void delete(Long id) {
+    private void validateStatusChange(Order order, OrderStatus target, AuthenticatedUser caller) {
+        if (!caller.admin() && !USER_SETTABLE_STATUSES.contains(target)) {
+            log.warn("User {} tried to set status {} on order {}", caller.id(), target, order.getId());
+            throw new AccessDeniedException("Changing the order status to " + target + " is not allowed");
+        }
+
+        if (!order.getStatus().canTransitionTo(target)) {
+            log.warn("Rejected status change of order {}: {} -> {}", order.getId(), order.getStatus(), target);
+            throw new InvalidOrderStatusTransitionException(order.getStatus(), target);
+        }
+    }
+
+    public void delete(Long id, AuthenticatedUser caller) {
         log.info("Deleting order with id: {}", id);
 
-        orderRepository.delete(findOrderById(id));
+        writeTransaction.executeWithoutResult(
+                status -> orderRepository.delete(findAccessibleOrder(id, caller)));
+
         log.info("Order deleted successfully with id: {}", id);
     }
 
@@ -182,24 +259,39 @@ public class OrderService {
         );
     }
 
-    private OrderResponse toResponse(
-            Order order,
-            Map<String, Optional<UserDto>> users
-    ) {
-        UserDto user = users
-                .computeIfAbsent(order.getUserEmail(), this::resolveUser)
-                .orElse(null);
-
-        return orderMapper.toResponse(order, user);
+    private <T> T inTransaction(TransactionTemplate template, Supplier<T> work) {
+        return template.execute(status -> work.get());
     }
 
-    private Optional<UserDto> resolveUser(String email) {
+    private OrderResponse withUser(OrderResponse order, Map<Long, Optional<UserDto>> users) {
+        UserDto user = users
+                .computeIfAbsent(order.userId(), this::resolveUser)
+                .orElse(null);
+
+        return order.withUser(user);
+    }
+
+    private Optional<UserDto> resolveUser(Long userId) {
         try {
-            return Optional.ofNullable(userClient.getUserByEmail(email));
+            return Optional.ofNullable(userLookup.getById(userId));
         } catch (ResourceNotFoundException exception) {
-            log.warn("User with email {} was not found in User Service", email);
+            log.warn("User {} was not found in User Service", userId);
+            return Optional.empty();
+        } catch (UserServiceUnavailableException exception) {
+            log.warn("User Service unavailable, returning order without user info (userId={})", userId);
             return Optional.empty();
         }
+    }
+
+    private Order findAccessibleOrder(Long id, AuthenticatedUser caller) {
+        Order order = findOrderById(id);
+
+        if (!caller.admin() && !order.getUserId().equals(caller.id())) {
+            log.warn("User {} tried to access order {} of user {}",
+                    caller.id(), id, order.getUserId());
+            throw new AccessDeniedException("Access to order " + id + " is denied");
+        }
+        return order;
     }
 
     private Order findOrderById(Long id) {

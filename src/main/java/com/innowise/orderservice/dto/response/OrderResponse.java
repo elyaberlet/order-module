@@ -16,4 +16,9 @@ public record OrderResponse(
         List<OrderItemDto> items,
         UserDto user,
         boolean userInfoAvailable) {
+
+    public OrderResponse withUser(UserDto user) {
+        return new OrderResponse(
+                id, userId, status, totalPrice, createdAt, updatedAt, items, user, user != null);
+    }
 }

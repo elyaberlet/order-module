@@ -8,12 +8,12 @@ import com.innowise.orderservice.entity.OrderItem;
 import com.innowise.orderservice.entity.OrderStatus;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.autoconfigure.rsocket.RSocketProperties;
 import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
 import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -29,12 +29,9 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Схема создаётся настоящими миграциями Liquibase, а Hibernate её проверяет (ddl-auto=validate):
- * тест заодно ловит расхождения между entity и миграциями. Нужен запущенный Docker.
- */
 @DataJpaTest(properties = {
         "spring.liquibase.enabled=true",
         "spring.jpa.hibernate.ddl-auto=validate"
@@ -91,10 +88,32 @@ class OrderRepositoryTest {
         orderRepository.save(newOrder(20L, OrderStatus.PAID));
         orderRepository.flush();
 
-        List<Order> result = orderRepository.findByUserId(10L);
+        Page<Order> result = orderRepository.findByUserId(10L, PageRequest.of(0, 10));
 
-        assertEquals(1, result.size());
-        assertEquals(10L, result.get(0).getUserId());
+        assertEquals(1, result.getTotalElements());
+        assertEquals(10L, result.getContent().get(0).getUserId());
+    }
+
+    @Test
+    void findByUserId_shouldReturnTheRequestedPageInTheRequestedOrder() {
+        Order first = orderRepository.save(newOrder(10L, OrderStatus.CREATED));
+        Order second = orderRepository.save(newOrder(10L, OrderStatus.CREATED));
+        Order third = orderRepository.save(newOrder(10L, OrderStatus.CREATED));
+        orderRepository.save(newOrder(20L, OrderStatus.CREATED));
+        orderRepository.flush();
+
+        Page<Order> page = orderRepository.findByUserId(
+                10L, PageRequest.of(0, 2, Sort.by(Sort.Direction.DESC, "id")));
+
+        assertEquals(3, page.getTotalElements());
+        assertEquals(2, page.getTotalPages());
+        assertEquals(List.of(third.getId(), second.getId()),
+                page.getContent().stream().map(Order::getId).toList());
+
+        Page<Order> lastPage = orderRepository.findByUserId(
+                10L, PageRequest.of(1, 2, Sort.by(Sort.Direction.DESC, "id")));
+
+        assertEquals(List.of(first.getId()), lastPage.getContent().stream().map(Order::getId).toList());
     }
 
     @Test
@@ -141,6 +160,21 @@ class OrderRepositoryTest {
     }
 
     @Test
+    void findAll_shouldRestrictToOrdersOfOwner() {
+        saveTwoOrders();
+
+        Page<Order> result = findPage(OrderSpecification.ownedBy(10L));
+
+        assertEquals(1, result.getTotalElements());
+        assertEquals(10L, result.getContent().get(0).getUserId());
+    }
+
+    @Test
+    void ownedBy_shouldRejectNullUserId() {
+        assertThrows(NullPointerException.class, () -> OrderSpecification.ownedBy(null));
+    }
+
+    @Test
     void delete_shouldSoftDeleteOrderAndHideItFromQueries() {
         Order order = orderRepository.saveAndFlush(newOrder(10L, OrderStatus.CREATED));
 
@@ -148,7 +182,7 @@ class OrderRepositoryTest {
         orderRepository.flush();
 
         assertTrue(orderRepository.findAll().isEmpty());
-        assertTrue(orderRepository.findByUserId(10L).isEmpty());
+        assertTrue(orderRepository.findByUserId(10L, PageRequest.of(0, 10)).isEmpty());
         assertEquals(1L, jdbcTemplate.queryForObject(
                 "select count(*) from orders where id = ? and deleted = true", Long.class, order.getId()));
     }
@@ -166,7 +200,6 @@ class OrderRepositoryTest {
     private Order newOrder(Long userId, OrderStatus status) {
         Order order = new Order();
         order.setUserId(userId);
-        order.setUserEmail("user" + userId + "@example.com");
         order.setStatus(status);
         order.setTotalPrice(new BigDecimal("100.00"));
         return order;

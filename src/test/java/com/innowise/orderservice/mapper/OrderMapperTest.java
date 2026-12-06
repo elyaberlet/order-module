@@ -1,7 +1,6 @@
 
 package com.innowise.orderservice.mapper;
 
-import com.innowise.orderservice.dto.request.CreateOrderRequest;
 import com.innowise.orderservice.dto.request.OrderItemRequest;
 import com.innowise.orderservice.dto.request.UpdateOrderRequest;
 import com.innowise.orderservice.dto.response.OrderResponse;
@@ -17,7 +16,12 @@ import org.mapstruct.factory.Mappers;
 import java.math.BigDecimal;
 import java.util.List;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OrderMapperTest {
 
@@ -26,33 +30,6 @@ class OrderMapperTest {
     @BeforeEach
     void setUp() {
         orderMapper = Mappers.getMapper(OrderMapper.class);
-    }
-
-    @Test
-    void toEntity_shouldMapCreateOrderRequest() {
-        CreateOrderRequest request = new CreateOrderRequest(
-                "customer@example.com",
-                List.of(new OrderItemRequest(1L, 2))
-        );
-
-        Order order = orderMapper.toEntity(request);
-
-        assertNotNull(order);
-
-        // Поле, которое MapStruct должен заполнить
-        assertEquals("customer@example.com", order.getUserEmail());
-
-        // Поля, которые не должны заполняться маппером
-        assertNull(order.getId());
-        assertNull(order.getUserId());
-
-        // Должны сохраниться значения по умолчанию из Order
-        assertEquals(OrderStatus.CREATED, order.getStatus());
-        assertEquals(BigDecimal.ZERO, order.getTotalPrice());
-        assertFalse(order.isDeleted());
-
-        assertNotNull(order.getItems());
-        assertTrue(order.getItems().isEmpty());
     }
 
     @Test
@@ -78,7 +55,6 @@ class OrderMapperTest {
         Order order = new Order();
         order.setId(10L);
         order.setUserId(20L);
-        order.setUserEmail("customer@example.com");
         order.setStatus(OrderStatus.CREATED);
         order.setTotalPrice(new BigDecimal("150.00"));
 
@@ -90,7 +66,6 @@ class OrderMapperTest {
         assertEquals(OrderStatus.PAID, order.getStatus());
         assertEquals(10L, order.getId());
         assertEquals(20L, order.getUserId());
-        assertEquals("customer@example.com", order.getUserEmail());
         assertEquals(new BigDecimal("150.00"), order.getTotalPrice());
     }
 

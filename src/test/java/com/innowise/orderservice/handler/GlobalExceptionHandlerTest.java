@@ -2,6 +2,8 @@ package com.innowise.orderservice.handler;
 
 import com.innowise.orderservice.dto.response.ErrorResponse;
 import com.innowise.orderservice.entity.Order;
+import com.innowise.orderservice.entity.OrderStatus;
+import com.innowise.orderservice.exception.InvalidOrderStatusTransitionException;
 import com.innowise.orderservice.exception.ResourceNotFoundException;
 import com.innowise.orderservice.exception.UserServiceUnavailableException;
 import com.innowise.orderservice.exception.handler.GlobalExceptionHandler;
@@ -13,6 +15,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.validation.FieldError;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
@@ -41,6 +44,19 @@ class GlobalExceptionHandlerTest {
     void handleUserServiceUnavailable_shouldReturn503() {
         assertError(handler.handleUserServiceUnavailable(new UserServiceUnavailableException("User Service unavailable")),
                 HttpStatus.SERVICE_UNAVAILABLE, "User Service unavailable");
+    }
+
+    @Test
+    void handleInvalidStatusTransition_shouldReturn409() {
+        assertError(handler.handleInvalidStatusTransition(
+                        new InvalidOrderStatusTransitionException(OrderStatus.SHIPPED, OrderStatus.CREATED)),
+                HttpStatus.CONFLICT, "Order status cannot be changed from SHIPPED to CREATED");
+    }
+
+    @Test
+    void handleAccessDenied_shouldReturn403WithoutLeakingDetails() {
+        assertError(handler.handleAccessDenied(new AccessDeniedException("Access to order 5 is denied")),
+                HttpStatus.FORBIDDEN, "Access denied");
     }
 
     @Test

@@ -8,11 +8,6 @@ import jakarta.validation.constraints.NotEmpty;
 import java.util.List;
 
 public record CreateOrderRequest(
-
-        @NotBlank(message = "Email must not be blank")
-        @Email(message = "Invalid email format")
-        String email,
-
         @NotEmpty(message = "Order must contain at least one item")
         @Valid
         List<OrderItemRequest> items

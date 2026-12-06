@@ -20,15 +20,6 @@ import org.mapstruct.MappingTarget;
 public interface OrderMapper {
 
     @Mapping(target = "id", ignore = true)
-    @Mapping(target = "userId", ignore = true)
-    @Mapping(target = "userEmail", source = "email")
-    @Mapping(target = "status", ignore = true)
-    @Mapping(target = "totalPrice", ignore = true)
-    @Mapping(target = "deleted", ignore = true)
-    @Mapping(target = "items", ignore = true)
-    Order toEntity(CreateOrderRequest request);
-
-    @Mapping(target = "id", ignore = true)
     @Mapping(target = "order", ignore = true)
     @Mapping(target = "item", source = "item")
     @Mapping(target = "quantity", source = "request.quantity")

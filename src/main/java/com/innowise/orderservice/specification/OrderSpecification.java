@@ -6,6 +6,7 @@ import org.springframework.data.jpa.domain.Specification;
 
 import java.time.Instant;
 import java.util.Collection;
+import java.util.Objects;
 
 public final class OrderSpecification {
 
@@ -20,6 +21,11 @@ public final class OrderSpecification {
     public static Specification<Order> createdTo(Instant to) {
         return (root, query, cb) ->
                 to == null ? null : cb.lessThanOrEqualTo(root.get("createdAt"), to);
+    }
+
+    public static Specification<Order> ownedBy(Long userId) {
+        Objects.requireNonNull(userId, "userId must not be null");
+        return (root, query, cb) -> cb.equal(root.get("userId"), userId);
     }
 
     public static Specification<Order> statusIn(Collection<OrderStatus> statuses) {

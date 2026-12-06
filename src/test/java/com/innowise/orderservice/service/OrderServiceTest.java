@@ -1,6 +1,5 @@
 package com.innowise.orderservice.service;
 
-import com.innowise.orderservice.client.UserClient;
 import com.innowise.orderservice.dto.request.CreateOrderRequest;
 import com.innowise.orderservice.dto.request.OrderItemRequest;
 import com.innowise.orderservice.dto.request.UpdateOrderRequest;
@@ -11,13 +10,20 @@ import com.innowise.orderservice.entity.Order;
 import com.innowise.orderservice.entity.OrderItem;
 import com.innowise.orderservice.entity.OrderStatus;
 import com.innowise.orderservice.event.PaymentCompletedEvent;
+import com.innowise.orderservice.exception.InvalidOrderStatusTransitionException;
 import com.innowise.orderservice.exception.ResourceNotFoundException;
 import com.innowise.orderservice.exception.UserServiceUnavailableException;
 import com.innowise.orderservice.mapper.OrderMapper;
 import com.innowise.orderservice.repository.ItemRepository;
 import com.innowise.orderservice.repository.OrderRepository;
+import com.innowise.orderservice.security.AuthenticatedUser;
+import jakarta.persistence.criteria.CriteriaBuilder;
+import jakarta.persistence.criteria.CriteriaQuery;
+import jakarta.persistence.criteria.Path;
+import jakarta.persistence.criteria.Root;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mapstruct.factory.Mappers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.InjectMocks;
@@ -28,17 +34,35 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class OrderServiceTest {
+
+    private static final AuthenticatedUser ADMIN = new AuthenticatedUser(1L, true);
+    private static final AuthenticatedUser OWNER = new AuthenticatedUser(10L, false);
+    private static final AuthenticatedUser STRANGER = new AuthenticatedUser(20L, false);
 
     @Mock
     private OrderRepository orderRepository;
@@ -50,24 +74,19 @@ class OrderServiceTest {
     private ItemRepository itemRepository;
 
     @Mock
-    private UserClient userClient;
+    private UserLookupService userLookup;
+
+    @Mock
+    private PlatformTransactionManager transactionManager;
 
     @InjectMocks
     private OrderService orderService;
 
     @Test
-    void create_shouldCalculateTotalPriceAndSaveOrder() {
-        String email = "customer@example.com";
-
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
+    void create_shouldCalculateTotalPriceAndSaveOrderForTheUserFromTheToken() {
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
         CreateOrderRequest request = new CreateOrderRequest(
-                email,
                 List.of(
                         new OrderItemRequest(1L, 2),
                         new OrderItemRequest(2L, 3)
@@ -84,16 +103,12 @@ class OrderServiceTest {
         item2.setName("Mouse");
         item2.setPrice(new BigDecimal("10.00"));
 
-        Order order = new Order();
-
         OrderResponse expectedResponse = mock(OrderResponse.class);
 
-        when(userClient.getUserByEmail(email)).thenReturn(user);
+        when(userLookup.getById(10L)).thenReturn(user);
 
         when(itemRepository.findAllById(List.of(1L, 2L)))
                 .thenReturn(List.of(item1, item2));
-
-        when(orderMapper.toEntity(request)).thenReturn(order);
 
         when(orderMapper.toOrderItem(
                 any(OrderItemRequest.class),
@@ -113,7 +128,7 @@ class OrderServiceTest {
         when(orderMapper.toResponse(any(Order.class), eq(user)))
                 .thenReturn(expectedResponse);
 
-        OrderResponse result = orderService.create(request);
+        OrderResponse result = orderService.create(request, 10L);
 
         ArgumentCaptor<Order> orderCaptor =
                 ArgumentCaptor.forClass(Order.class);
@@ -123,7 +138,7 @@ class OrderServiceTest {
         Order savedOrder = orderCaptor.getValue();
 
         assertEquals(10L, savedOrder.getUserId());
-        assertEquals(email, savedOrder.getUserEmail());
+        assertEquals(OrderStatus.CREATED, savedOrder.getStatus());
         assertEquals(
                 new BigDecimal("80.00"),
                 savedOrder.getTotalPrice()
@@ -140,7 +155,7 @@ class OrderServiceTest {
 
         assertSame(expectedResponse, result);
 
-        verify(userClient).getUserByEmail(email);
+        verify(userLookup).getById(10L);
         verify(itemRepository).findAllById(List.of(1L, 2L));
         verify(orderMapper, times(2))
                 .toOrderItem(any(OrderItemRequest.class), any(Item.class));
@@ -148,72 +163,87 @@ class OrderServiceTest {
 
     @Test
     void create_shouldThrowExceptionWhenItemDoesNotExist() {
-        String email = "customer@example.com";
-
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
         CreateOrderRequest request = new CreateOrderRequest(
-                email,
                 List.of(new OrderItemRequest(999L, 1))
         );
 
-        when(userClient.getUserByEmail(email)).thenReturn(user);
+        when(userLookup.getById(10L)).thenReturn(user);
 
         when(itemRepository.findAllById(List.of(999L)))
                 .thenReturn(List.of());
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> orderService.create(request)
+                () -> orderService.create(request, 10L)
         );
 
-        verify(userClient).getUserByEmail(email);
+        verify(userLookup).getById(10L);
         verify(itemRepository).findAllById(List.of(999L));
         verify(orderRepository, never()).save(any(Order.class));
     }
 
     @Test
     void create_shouldThrowExceptionWhenUserServiceIsUnavailable() {
-        String email = "customer@example.com";
-
         CreateOrderRequest request = new CreateOrderRequest(
-                email,
                 List.of(new OrderItemRequest(1L, 1))
         );
 
-        when(userClient.getUserByEmail(email))
+        when(userLookup.getById(10L))
                 .thenThrow(new UserServiceUnavailableException(
                         "User Service is currently unavailable"
                 ));
 
         assertThrows(
                 UserServiceUnavailableException.class,
-                () -> orderService.create(request)
+                () -> orderService.create(request, 10L)
         );
 
-        verify(userClient).getUserByEmail(email);
+        verify(userLookup).getById(10L);
+        verifyNoInteractions(itemRepository);
+        verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    @Test
+    void create_shouldThrowNotFoundWhenTheUserFromTheTokenDoesNotExist() {
+        CreateOrderRequest request = new CreateOrderRequest(
+                List.of(new OrderItemRequest(1L, 1))
+        );
+
+        when(userLookup.getById(10L))
+                .thenThrow(new ResourceNotFoundException("User not found"));
+
+        assertThrows(
+                ResourceNotFoundException.class,
+                () -> orderService.create(request, 10L)
+        );
+
+        verifyNoInteractions(itemRepository);
+        verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    @Test
+    void create_shouldRejectATokenWithoutUserId() {
+        CreateOrderRequest request = new CreateOrderRequest(
+                List.of(new OrderItemRequest(1L, 1))
+        );
+
+        assertThrows(
+                AccessDeniedException.class,
+                () -> orderService.create(request, null)
+        );
+
+        verifyNoInteractions(userLookup);
         verifyNoInteractions(itemRepository);
         verify(orderRepository, never()).save(any(Order.class));
     }
 
     @Test
     void create_shouldMergeDuplicateItems() {
-        String email = "customer@example.com";
-
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
         CreateOrderRequest request = new CreateOrderRequest(
-                email,
                 List.of(
                         new OrderItemRequest(1L, 2),
                         new OrderItemRequest(1L, 3)
@@ -225,12 +255,10 @@ class OrderServiceTest {
         item.setName("Keyboard");
         item.setPrice(new BigDecimal("25.00"));
 
-        when(userClient.getUserByEmail(email)).thenReturn(user);
+        when(userLookup.getById(10L)).thenReturn(user);
 
         when(itemRepository.findAllById(List.of(1L)))
                 .thenReturn(List.of(item));
-
-        when(orderMapper.toEntity(request)).thenReturn(new Order());
 
         when(orderMapper.toOrderItem(any(OrderItemRequest.class), eq(item)))
                 .thenAnswer(invocation -> {
@@ -248,7 +276,7 @@ class OrderServiceTest {
         when(orderMapper.toResponse(any(Order.class), eq(user)))
                 .thenReturn(mock(OrderResponse.class));
 
-        orderService.create(request);
+        orderService.create(request, 10L);
 
         ArgumentCaptor<Order> captor =
                 ArgumentCaptor.forClass(Order.class);
@@ -270,39 +298,22 @@ class OrderServiceTest {
     }
 
     @Test
-    void getById_shouldReturnOrderWhenOrderExists() {
-        Long orderId = 1L;
-        String email = "customer@example.com";
+    void getById_shouldReturnOrderWithUserProfile() {
+        Order order = orderOf(1L, 10L);
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
-        Order order = new Order();
-        order.setId(orderId);
-        order.setUserEmail(email);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(orderMapper.toResponse(eq(order), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(order));
+        when(userLookup.getById(10L)).thenReturn(user);
 
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
+        OrderResponse result = orderService.getById(1L, ADMIN);
 
-        OrderResponse expectedResponse = mock(OrderResponse.class);
+        assertEquals(1L, result.id());
+        assertEquals(user, result.user());
+        assertTrue(result.userInfoAvailable());
 
-        when(orderRepository.findById(orderId))
-                .thenReturn(Optional.of(order));
-
-        when(userClient.getUserByEmail(email))
-                .thenReturn(user);
-
-        when(orderMapper.toResponse(order, user))
-                .thenReturn(expectedResponse);
-
-        OrderResponse result = orderService.getById(orderId);
-
-        assertSame(expectedResponse, result);
-
-        verify(orderRepository).findById(orderId);
-        verify(userClient).getUserByEmail(email);
-        verify(orderMapper).toResponse(order, user);
+        verify(userLookup).getById(10L);
     }
 
     @Test
@@ -314,151 +325,117 @@ class OrderServiceTest {
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> orderService.getById(orderId)
+                () -> orderService.getById(orderId, ADMIN)
         );
 
         verify(orderRepository).findById(orderId);
-        verifyNoInteractions(userClient);
+        verifyNoInteractions(userLookup);
         verifyNoInteractions(orderMapper);
     }
 
     @Test
-    void getByUserId_shouldReturnUserOrdersAndCacheUserLookup() {
+    void getByUserId_shouldReturnAPageOfUserOrdersAndResolveTheUserOnce() {
         Long userId = 10L;
-        String email = "customer@example.com";
+        Pageable pageable = PageRequest.of(0, 10);
+        Order firstOrder = orderOf(1L, userId);
+        Order secondOrder = orderOf(2L, userId);
+        UserDto user = new UserDto(userId, "John", "Doe", "customer@example.com");
 
-        Order firstOrder = new Order();
-        firstOrder.setId(1L);
-        firstOrder.setUserId(userId);
-        firstOrder.setUserEmail(email);
+        when(orderRepository.findByUserId(userId, pageable))
+                .thenReturn(new PageImpl<>(List.of(firstOrder, secondOrder), pageable, 2));
+        when(orderMapper.toResponse(eq(firstOrder), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(firstOrder));
+        when(orderMapper.toResponse(eq(secondOrder), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(secondOrder));
+        when(userLookup.getById(userId)).thenReturn(user);
 
-        Order secondOrder = new Order();
-        secondOrder.setId(2L);
-        secondOrder.setUserId(userId);
-        secondOrder.setUserEmail(email);
+        Page<OrderResponse> result = orderService.getByUserId(userId, pageable);
 
-        UserDto user = new UserDto(
-                userId,
-                "John",
-                "Doe",
-                email
-        );
+        assertEquals(2, result.getTotalElements());
+        assertEquals(1L, result.getContent().get(0).id());
+        assertEquals(2L, result.getContent().get(1).id());
+        assertEquals(user, result.getContent().get(0).user());
+        assertEquals(user, result.getContent().get(1).user());
 
-        OrderResponse firstResponse = mock(OrderResponse.class);
-        OrderResponse secondResponse = mock(OrderResponse.class);
-
-        when(orderRepository.findByUserId(userId))
-                .thenReturn(List.of(firstOrder, secondOrder));
-
-        when(userClient.getUserByEmail(email))
-                .thenReturn(user);
-
-        when(orderMapper.toResponse(firstOrder, user))
-                .thenReturn(firstResponse);
-
-        when(orderMapper.toResponse(secondOrder, user))
-                .thenReturn(secondResponse);
-
-        List<OrderResponse> result = orderService.getByUserId(userId);
-
-        assertEquals(2, result.size());
-        assertSame(firstResponse, result.get(0));
-        assertSame(secondResponse, result.get(1));
-
-        verify(orderRepository).findByUserId(userId);
-        verify(userClient, times(1)).getUserByEmail(email);
-        verify(orderMapper).toResponse(firstOrder, user);
-        verify(orderMapper).toResponse(secondOrder, user);
+        verify(userLookup, times(1)).getById(userId);
     }
 
     @Test
-    void getAll_shouldReturnPagedOrders() {
-        String email = "customer@example.com";
-
-        Order order = new Order();
-        order.setId(1L);
-        order.setUserId(10L);
-        order.setUserEmail(email);
-
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
-
-        OrderResponse expectedResponse = mock(OrderResponse.class);
-
+    void getByUserId_shouldReturnAnEmptyPageWithoutCallingUserService() {
         Pageable pageable = PageRequest.of(0, 10);
-        Page<Order> orderPage = new PageImpl<>(List.of(order));
+        when(orderRepository.findByUserId(99L, pageable)).thenReturn(new PageImpl<>(List.of()));
 
-        when(orderRepository.findAll(
-                ArgumentMatchers.<Specification<Order>>any(),
-                eq(pageable)
-        )).thenReturn(orderPage);
+        Page<OrderResponse> result = orderService.getByUserId(99L, pageable);
 
-        when(userClient.getUserByEmail(email))
-                .thenReturn(user);
+        assertTrue(result.isEmpty());
+        verifyNoInteractions(userLookup);
+    }
 
-        when(orderMapper.toResponse(order, user))
-                .thenReturn(expectedResponse);
+    @Test
+    void getAll_shouldReturnPagedOrdersWithUserProfiles() {
+        Order order = orderOf(1L, 10L);
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
+        Pageable pageable = PageRequest.of(0, 10);
 
-        Page<OrderResponse> result = orderService.getAll(
-                null,
-                null,
-                List.of(),
-                pageable
-        );
+        when(orderRepository.findAll(ArgumentMatchers.<Specification<Order>>any(), eq(pageable)))
+                .thenReturn(new PageImpl<>(List.of(order)));
+        when(orderMapper.toResponse(eq(order), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(order));
+        when(userLookup.getById(10L)).thenReturn(user);
+
+        Page<OrderResponse> result = orderService.getAll(null, null, List.of(), pageable, ADMIN);
 
         assertEquals(1, result.getTotalElements());
-        assertEquals(1, result.getContent().size());
-        assertSame(expectedResponse, result.getContent().get(0));
+        assertEquals(user, result.getContent().get(0).user());
 
-        verify(orderRepository).findAll(
-                ArgumentMatchers.<Specification<Order>>any(),
-                eq(pageable)
-        );
-
-        verify(userClient).getUserByEmail(email);
-        verify(orderMapper).toResponse(order, user);
+        verify(userLookup).getById(10L);
     }
 
     @Test
-    void update_shouldUpdateExistingOrder() {
-        Long orderId = 1L;
-        String email = "customer@example.com";
+    void update_shouldChangeTheStatusOfTheOrder() {
+        Order order = orderOf(1L, 10L);
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
-        Order order = new Order();
-        order.setId(orderId);
-        order.setUserId(10L);
-        order.setUserEmail(email);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(userLookup.getById(10L)).thenReturn(user);
 
-        UpdateOrderRequest request = mock(UpdateOrderRequest.class);
-        OrderResponse expectedResponse = mock(OrderResponse.class);
+        OrderResponse result = serviceWithRealMapper()
+                .update(1L, new UpdateOrderRequest(OrderStatus.PAID), ADMIN);
 
-        when(orderRepository.findById(orderId))
-                .thenReturn(Optional.of(order));
+        assertEquals(OrderStatus.PAID, order.getStatus());
+        assertEquals(OrderStatus.PAID, result.status());
+        assertEquals(1L, result.id());
+        verify(orderRepository).flush();
+    }
 
-        when(userClient.getUserByEmail(email))
-                .thenThrow(new ResourceNotFoundException("User not found"));
+    @Test
+    void update_shouldReturnTheUserProfileOfTheUpdatedOrder() {
+        Order order = orderOf(1L, 10L);
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
-        when(orderMapper.toResponse(
-                eq(order),
-                ArgumentMatchers.<UserDto>isNull()
-        )).thenReturn(expectedResponse);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(userLookup.getById(10L)).thenReturn(user);
 
-        OrderResponse result = orderService.update(orderId, request);
+        OrderResponse result = serviceWithRealMapper()
+                .update(1L, new UpdateOrderRequest(OrderStatus.PAID), ADMIN);
 
-        assertSame(expectedResponse, result);
+        assertEquals(user, result.user());
+        assertTrue(result.userInfoAvailable());
+    }
 
-        verify(orderRepository).findById(orderId);
-        verify(orderMapper).updateEntity(request, order);
-        verify(userClient).getUserByEmail(email);
+    @Test
+    void update_shouldStillUpdateTheOrderWhenTheUserDoesNotExist() {
+        Order order = orderOf(1L, 10L);
 
-        verify(orderMapper).toResponse(
-                eq(order),
-                ArgumentMatchers.<UserDto>isNull()
-        );
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(userLookup.getById(10L)).thenThrow(new ResourceNotFoundException("User not found"));
+
+        OrderResponse result = serviceWithRealMapper()
+                .update(1L, new UpdateOrderRequest(OrderStatus.PAID), ADMIN);
+
+        assertEquals(OrderStatus.PAID, order.getStatus());
+        assertNull(result.user());
+        assertFalse(result.userInfoAvailable());
     }
 
     @Test
@@ -471,7 +448,7 @@ class OrderServiceTest {
         when(orderRepository.findById(orderId))
                 .thenReturn(Optional.of(order));
 
-        orderService.delete(orderId);
+        orderService.delete(orderId, ADMIN);
 
         verify(orderRepository).findById(orderId);
         verify(orderRepository).delete(order);
@@ -486,7 +463,7 @@ class OrderServiceTest {
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> orderService.delete(orderId)
+                () -> orderService.delete(orderId, ADMIN)
         );
 
         verify(orderRepository).findById(orderId);
@@ -504,89 +481,51 @@ class OrderServiceTest {
 
         assertThrows(
                 ResourceNotFoundException.class,
-                () -> orderService.update(orderId, request)
+                () -> orderService.update(orderId, request, ADMIN)
         );
 
         verify(orderRepository).findById(orderId);
         verifyNoInteractions(orderMapper);
-        verifyNoInteractions(userClient);
+        verifyNoInteractions(userLookup);
     }
 
     @Test
-    void getById_shouldPropagateExceptionWhenUserServiceIsUnavailable() {
-        Long orderId = 1L;
-        String email = "customer@example.com";
+    void getById_shouldReturnOrderWithoutUserInfoWhenUserServiceIsUnavailable() {
+        Order order = orderOf(1L, 10L);
 
-        Order order = new Order();
-        order.setId(orderId);
-        order.setUserEmail(email);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(orderMapper.toResponse(eq(order), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(order));
+        when(userLookup.getById(10L))
+                .thenThrow(new UserServiceUnavailableException("User Service is currently unavailable"));
 
-        when(orderRepository.findById(orderId))
-                .thenReturn(Optional.of(order));
+        OrderResponse result = orderService.getById(1L, ADMIN);
 
-        when(userClient.getUserByEmail(email))
-                .thenThrow(new UserServiceUnavailableException(
-                        "User Service is currently unavailable"
-                ));
-
-        assertThrows(
-                UserServiceUnavailableException.class,
-                () -> orderService.getById(orderId)
-        );
-
-        verify(orderRepository).findById(orderId);
-        verify(userClient).getUserByEmail(email);
-        verifyNoInteractions(orderMapper);
+        assertEquals(1L, result.id());
+        assertNull(result.user());
+        assertFalse(result.userInfoAvailable());
     }
 
     @Test
     void getById_shouldReturnOrderWhenUserDoesNotExist() {
-        Long orderId = 1L;
-        String email = "missing@example.com";
+        Order order = orderOf(1L, 10L);
 
-        Order order = new Order();
-        order.setId(orderId);
-        order.setUserEmail(email);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(orderMapper.toResponse(eq(order), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(order));
+        when(userLookup.getById(10L)).thenThrow(new ResourceNotFoundException("User not found"));
 
-        when(orderRepository.findById(orderId))
-                .thenReturn(Optional.of(order));
+        OrderResponse result = orderService.getById(1L, ADMIN);
 
-        when(userClient.getUserByEmail(email))
-                .thenThrow(new ResourceNotFoundException("User not found"));
-
-        OrderResponse expectedResponse = mock(OrderResponse.class);
-
-        when(orderMapper.toResponse(
-                eq(order),
-                ArgumentMatchers.<UserDto>isNull()
-        )).thenReturn(expectedResponse);
-
-        OrderResponse result = orderService.getById(orderId);
-
-        assertSame(expectedResponse, result);
-
-        verify(orderRepository).findById(orderId);
-        verify(userClient).getUserByEmail(email);
-
-        verify(orderMapper).toResponse(
-                eq(order),
-                ArgumentMatchers.<UserDto>isNull()
-        );
+        assertNull(result.user());
+        assertFalse(result.userInfoAvailable());
     }
 
     @Test
     void create_shouldThrowExceptionWhenSomeItemsDoNotExist() {
-        String email = "customer@example.com";
-
-        UserDto user = new UserDto(
-                10L,
-                "John",
-                "Doe",
-                email
-        );
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
 
         CreateOrderRequest request = new CreateOrderRequest(
-                email,
                 List.of(
                         new OrderItemRequest(1L, 2),
                         new OrderItemRequest(2L, 1)
@@ -598,25 +537,23 @@ class OrderServiceTest {
         existingItem.setName("Keyboard");
         existingItem.setPrice(new BigDecimal("25.00"));
 
-        when(userClient.getUserByEmail(email)).thenReturn(user);
+        when(userLookup.getById(10L)).thenReturn(user);
 
         when(itemRepository.findAllById(List.of(1L, 2L)))
                 .thenReturn(List.of(existingItem));
 
         ResourceNotFoundException exception = assertThrows(
                 ResourceNotFoundException.class,
-                () -> orderService.create(request)
+                () -> orderService.create(request, 10L)
         );
 
         assertEquals("Items not found: [2]", exception.getMessage());
 
-        verify(userClient).getUserByEmail(email);
+        verify(userLookup).getById(10L);
         verify(itemRepository).findAllById(List.of(1L, 2L));
         verifyNoInteractions(orderMapper);
         verify(orderRepository, never()).save(any(Order.class));
     }
-
-    // Payment event tests
 
     @Test
     void handlePaymentCompleted_shouldSetOrderStatusToPaidWhenPaymentSucceeds() {
@@ -732,5 +669,175 @@ class OrderServiceTest {
 
         verify(orderRepository).findById(orderId);
         verify(orderRepository, never()).save(any(Order.class));
+    }
+
+    private OrderService serviceWithRealMapper() {
+        return new OrderService(orderRepository, Mappers.getMapper(OrderMapper.class), itemRepository,
+                userLookup, transactionManager);
+    }
+
+    private OrderResponse responseOf(Order order) {
+        return new OrderResponse(order.getId(), order.getUserId(), order.getStatus(),
+                BigDecimal.ZERO, null, null, List.of(), null, false);
+    }
+
+    private Order orderOf(Long orderId, Long userId) {
+        Order order = new Order();
+        order.setId(orderId);
+        order.setUserId(userId);
+        return order;
+    }
+
+    @Test
+    void getById_shouldReturnOrderToItsOwner() {
+        Order order = orderOf(1L, 10L);
+        UserDto user = new UserDto(10L, "John", "Doe", "customer@example.com");
+
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+        when(orderMapper.toResponse(eq(order), ArgumentMatchers.<UserDto>isNull()))
+                .thenReturn(responseOf(order));
+        when(userLookup.getById(10L)).thenReturn(user);
+
+        assertEquals(user, orderService.getById(1L, OWNER).user());
+    }
+
+    @Test
+    void getById_shouldDenyAccessToForeignOrder() {
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(orderOf(1L, 10L)));
+
+        assertThrows(AccessDeniedException.class, () -> orderService.getById(1L, STRANGER));
+
+        verifyNoInteractions(userLookup);
+        verifyNoInteractions(orderMapper);
+    }
+
+    @Test
+    void update_shouldDenyAccessToForeignOrder() {
+        UpdateOrderRequest request = mock(UpdateOrderRequest.class);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(orderOf(1L, 10L)));
+
+        assertThrows(AccessDeniedException.class, () -> orderService.update(1L, request, STRANGER));
+
+        verifyNoInteractions(orderMapper);
+        verifyNoInteractions(userLookup);
+    }
+
+    @Test
+    void update_shouldRejectStatusChangeByRegularUserEvenForOwnOrder() {
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(orderOf(1L, 10L)));
+
+        assertThrows(AccessDeniedException.class,
+                () -> orderService.update(1L, new UpdateOrderRequest(OrderStatus.PAID), OWNER));
+
+        verify(orderMapper, never()).updateEntity(any(UpdateOrderRequest.class), any(Order.class));
+        verifyNoInteractions(userLookup);
+    }
+
+    @Test
+    void update_shouldRejectTransitionOutOfAFinalStatus() {
+        Order order = orderOf(1L, 10L);
+        order.setStatus(OrderStatus.SHIPPED);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+
+        assertThrows(InvalidOrderStatusTransitionException.class,
+                () -> orderService.update(1L, new UpdateOrderRequest(OrderStatus.CREATED), ADMIN));
+
+        verify(orderMapper, never()).updateEntity(any(UpdateOrderRequest.class), any(Order.class));
+        verifyNoInteractions(userLookup);
+    }
+
+    @Test
+    void update_shouldRejectSettingTheSameStatus() {
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(orderOf(1L, 10L)));
+
+        assertThrows(InvalidOrderStatusTransitionException.class,
+                () -> orderService.update(1L, new UpdateOrderRequest(OrderStatus.CREATED), ADMIN));
+
+        verify(orderMapper, never()).updateEntity(any(UpdateOrderRequest.class), any(Order.class));
+    }
+
+    @Test
+    void update_shouldShipAPaidOrder() {
+        Order order = orderOf(1L, 10L);
+        order.setStatus(OrderStatus.PAID);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+
+        OrderResponse result = serviceWithRealMapper()
+                .update(1L, new UpdateOrderRequest(OrderStatus.SHIPPED), ADMIN);
+
+        assertEquals(OrderStatus.SHIPPED, order.getStatus());
+        assertEquals(OrderStatus.SHIPPED, result.status());
+    }
+
+    @Test
+    void delete_shouldDenyAccessToForeignOrder() {
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(orderOf(1L, 10L)));
+
+        assertThrows(AccessDeniedException.class, () -> orderService.delete(1L, STRANGER));
+
+        verify(orderRepository, never()).delete(any(Order.class));
+    }
+
+    @Test
+    void delete_shouldAllowOwner() {
+        Order order = orderOf(1L, 10L);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+
+        orderService.delete(1L, OWNER);
+
+        verify(orderRepository).delete(order);
+    }
+
+    @Test
+    void delete_shouldAllowAdminToDeleteAnyOrder() {
+        Order order = orderOf(1L, 10L);
+        when(orderRepository.findById(1L)).thenReturn(Optional.of(order));
+
+        orderService.delete(1L, ADMIN);
+
+        verify(orderRepository).delete(order);
+    }
+
+    @Test
+    void getAll_shouldRestrictRegularUserToOwnOrders() {
+        Pageable pageable = PageRequest.of(0, 10);
+        when(orderRepository.findAll(ArgumentMatchers.<Specification<Order>>any(), eq(pageable)))
+                .thenReturn(new PageImpl<>(List.of()));
+
+        orderService.getAll(null, null, List.of(), pageable, OWNER);
+
+        ArgumentCaptor<Specification<Order>> captor = ArgumentCaptor.forClass(Specification.class);
+        verify(orderRepository).findAll(captor.capture(), eq(pageable));
+
+        Root<Order> root = mock(Root.class);
+        CriteriaQuery<?> query = mock(CriteriaQuery.class);
+        CriteriaBuilder builder = mock(CriteriaBuilder.class);
+        Path<Object> userIdPath = mock(Path.class);
+        when(root.get("userId")).thenReturn(userIdPath);
+
+        captor.getValue().toPredicate(root, query, builder);
+
+        verify(builder).equal(userIdPath, 10L);
+    }
+
+    @Test
+    void getAll_shouldNotRestrictAdmin() {
+        Pageable pageable = PageRequest.of(0, 10);
+        when(orderRepository.findAll(ArgumentMatchers.<Specification<Order>>any(), eq(pageable)))
+                .thenReturn(new PageImpl<>(List.of()));
+
+        orderService.getAll(null, null, List.of(), pageable, ADMIN);
+
+        ArgumentCaptor<Specification<Order>> captor = ArgumentCaptor.forClass(Specification.class);
+        verify(orderRepository).findAll(captor.capture(), eq(pageable));
+
+        Root<Order> root = mock(Root.class);
+        CriteriaQuery<?> query = mock(CriteriaQuery.class);
+        CriteriaBuilder builder = mock(CriteriaBuilder.class);
+
+        captor.getValue().toPredicate(root, query, builder);
+
+        verifyNoInteractions(root);
+        verifyNoInteractions(builder);
     }
 }
