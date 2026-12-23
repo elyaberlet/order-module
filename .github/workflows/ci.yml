@@ -66,6 +66,7 @@ jobs:
           -Dsonar.organization=elyaberlet
           -Dsonar.projectKey=elyaberlet_orderservice
           -Dsonar.token=$SONAR_TOKEN
+          -Dsonar.scanner.skipJreProvisioning=true
           -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
           -Dsonar.qualitygate.wait=true
 
