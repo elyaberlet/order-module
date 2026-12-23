@@ -63,3 +63,14 @@ resilience4j:
 service-account:
   username: ${SERVICE_ACCOUNT_USERNAME}
   password: ${SERVICE_ACCOUNT_PASSWORD}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
